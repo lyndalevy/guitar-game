@@ -1,0 +1,443 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Pluck</title>
+<style>
+  :root {
+    --ink: #f6efe3;
+    --muted: #b6a690;
+    --gold: #ffc23d;
+    --red: #ff5a4e;
+    --bg: #120b07;
+    --panel: rgba(18, 11, 7, 0.86);
+  }
+  html, body {
+    margin: 0; height: 100%; overflow: hidden;
+    background: var(--bg); color: var(--ink);
+    font-family: -apple-system, "SF Pro Text", "Helvetica Neue", Arial, sans-serif;
+    touch-action: none; user-select: none; -webkit-user-select: none;
+  }
+  canvas { display: block; }
+
+  /* HUD */
+  #hud {
+    position: fixed; top: 0; left: 0; right: 0;
+    display: grid; grid-template-columns: 1fr auto 1fr; align-items: start;
+    padding: 18px 20px; pointer-events: none;
+  }
+  .label {
+    font-size: 11px; font-weight: 600; letter-spacing: 0.2em;
+    text-transform: uppercase; color: var(--muted); margin-bottom: 6px;
+  }
+  .value { font-variant-numeric: tabular-nums; font-weight: 700; line-height: 1; }
+  #scoreBox { text-align: center; }
+  #score { font-size: 46px; letter-spacing: -0.01em; }
+  #timeBox { text-align: right; }
+  #time { font-size: 30px; }
+  #time.low { color: var(--red); }
+
+  /* key letters under each string */
+  .key {
+    position: fixed; transform: translate(-50%, -50%); pointer-events: none;
+    width: 44px; height: 44px; border-radius: 50%; box-sizing: border-box;
+    display: flex; align-items: center; justify-content: center;
+    background: rgba(18, 11, 7, 0.9); border: 3px solid var(--gold);
+    color: var(--ink); font-size: 22px; font-weight: 800; line-height: 1;
+  }
+
+  /* popups */
+  .pop {
+    position: fixed; transform: translate(-50%, -50%);
+    font-weight: 800; font-size: 22px; letter-spacing: 0.02em;
+    pointer-events: none; text-shadow: 0 2px 8px rgba(0,0,0,0.6);
+    animation: rise 0.75s ease-out forwards;
+  }
+  .pop.good { color: var(--ink); }
+  .pop.bonus { color: var(--gold); font-size: 26px; }
+  .pop.bad { color: var(--red); }
+  @keyframes rise {
+    from { opacity: 1; margin-top: 0; }
+    to   { opacity: 0; margin-top: -60px; }
+  }
+
+  /* start / end screens */
+  #overlay {
+    position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+    background: var(--panel); padding: 16px; box-sizing: border-box;
+  }
+  #overlay.hidden { display: none; }
+  .card { max-width: 420px; text-align: center; }
+  h1 {
+    font-family: Georgia, "Times New Roman", serif; font-style: italic;
+    font-size: 72px; font-weight: 700; letter-spacing: -0.03em; line-height: 1;
+    margin: 0 0 14px; color: var(--gold);
+  }
+  .sub { font-size: 17px; line-height: 1.55; color: var(--ink); margin: 0 0 22px; }
+  .sub b { color: var(--gold); }
+  .rules { font-size: 14px; line-height: 1.6; color: var(--muted); margin: 0 0 26px; }
+  .big { font-size: 56px; font-weight: 800; font-variant-numeric: tabular-nums; margin: 4px 0 18px; line-height: 1; }
+  .go {
+    display: inline-block; font-size: 13px; font-weight: 700; letter-spacing: 0.22em;
+    text-transform: uppercase; padding: 14px 26px; border-radius: 999px;
+    background: var(--gold); color: #1c120b;
+  }
+</style>
+</head>
+<body>
+
+<div id="hud">
+  <div></div>
+  <div id="scoreBox">
+    <div class="label">Score</div>
+    <div id="score" class="value">0</div>
+  </div>
+  <div id="timeBox">
+    <div class="label">Time left</div>
+    <div id="time" class="value">60.0</div>
+  </div>
+</div>
+
+<div id="overlay">
+  <div class="card" id="card"></div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+(() => {
+  // ---------- settings ----------
+  const KEYS = ['D', 'F', 'G', 'H'];
+  const XS = [-1.65, -0.55, 0.55, 1.65];      // string positions
+  const PITCH = [164.8, 220.0, 293.7, 392.0]; // pluck sound per string
+  const SPEED = 14;          // units per second notes travel
+  const SPAWN_Z = -32;       // where notes appear
+  const TRAVEL = -SPAWN_Z / SPEED;
+  const HIT_WIN = 0.13;      // seconds either side of the line that count as a hit
+  const SLIP_WIN = 0.45;     // a near-miss on a gold note = slip (-3 s)
+  const ROUND = 60;
+  const BEAT = 0.25;         // eighth notes at 120 BPM
+  const GOLD_CHANCE = 0.16;
+
+  // ---------- three.js scene ----------
+  const renderer = new THREE.WebGLRenderer({ antialias: true });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  document.body.prepend(renderer.domElement);
+
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x120b07);
+  scene.fog = new THREE.Fog(0x120b07, 18, 36);
+
+  const camera = new THREE.PerspectiveCamera(50, 1, 0.1, 100);
+  camera.position.set(0, 6, 6.5);
+  camera.lookAt(0, 0, -5);
+
+  scene.add(new THREE.AmbientLight(0xffe8cc, 0.55));
+  const sun = new THREE.DirectionalLight(0xffffff, 0.9);
+  sun.position.set(2, 8, 4);
+  scene.add(sun);
+
+  // fretboard
+  const board = new THREE.Mesh(
+    new THREE.BoxGeometry(4.8, 0.2, 46),
+    new THREE.MeshStandardMaterial({ color: 0x3b2417, roughness: 0.85 })
+  );
+  board.position.set(0, -0.12, -18);
+  scene.add(board);
+
+  const fretMat = new THREE.MeshStandardMaterial({ color: 0xa89a86, metalness: 0.6, roughness: 0.35 });
+  const frets = [];
+  for (let z = 4; z > -42; z -= 4) {
+    const f = new THREE.Mesh(new THREE.BoxGeometry(4.8, 0.06, 0.08), fretMat);
+    f.position.set(0, 0.0, z);
+    scene.add(f); frets.push(f);
+  }
+
+  // hit line
+  const hitLine = new THREE.Mesh(
+    new THREE.BoxGeometry(4.9, 0.05, 0.16),
+    new THREE.MeshBasicMaterial({ color: 0xffc23d })
+  );
+  hitLine.position.set(0, 0.05, 0);
+  scene.add(hitLine);
+
+  // strings
+  const strings = XS.map((x, i) => {
+    const m = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.025 + i * 0.006, 0.025 + i * 0.006, 46, 8),
+      new THREE.MeshStandardMaterial({ color: 0xd9d1c3, metalness: 0.7, roughness: 0.3, emissive: 0x000000 })
+    );
+    m.rotation.x = Math.PI / 2;
+    m.position.set(x, 0.12, -18);
+    scene.add(m);
+    return { mesh: m, amp: 0, flash: 0 };
+  });
+
+  // letter labels just below the hit line
+  function letterSprite(ch) {
+    const c = document.createElement('canvas');
+    c.width = c.height = 128;
+    const g = c.getContext('2d');
+    g.fillStyle = 'rgba(18,11,7,0.85)';
+    g.beginPath(); g.arc(64, 64, 58, 0, Math.PI * 2); g.fill();
+    g.strokeStyle = '#ffc23d'; g.lineWidth = 6; g.stroke();
+    g.fillStyle = '#f6efe3';
+    g.font = 'bold 72px -apple-system, Helvetica, Arial, sans-serif';
+    g.textAlign = 'center'; g.textBaseline = 'middle';
+    g.fillText(ch, 64, 68);
+    const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(c) }));
+    s.scale.set(0.7, 0.7, 1);
+    return s;
+  }
+  const keyLabels = KEYS.map(k => {
+    const d = document.createElement('div');
+    d.className = 'key'; d.textContent = k;
+    document.body.appendChild(d);
+    return d;
+  });
+
+  // notes
+  const noteGeo = new THREE.CylinderGeometry(0.34, 0.34, 0.14, 28);
+  const plainMat = new THREE.MeshStandardMaterial({ color: 0xf6efe3, emissive: 0x3a3020, roughness: 0.4 });
+  const goldMat = new THREE.MeshStandardMaterial({ color: 0xffc23d, emissive: 0x8a5a00, metalness: 0.3, roughness: 0.3 });
+  const ringGeo = new THREE.TorusGeometry(0.46, 0.04, 8, 32);
+  const ringMat = new THREE.MeshBasicMaterial({ color: 0xffc23d });
+
+  let notes = [];
+
+  function makeNote(lane, hitTime, gold) {
+    const mesh = new THREE.Mesh(noteGeo, gold ? goldMat : plainMat);
+    if (gold) {
+      const ring = new THREE.Mesh(ringGeo, ringMat);
+      ring.rotation.x = Math.PI / 2;
+      mesh.add(ring);
+    }
+    mesh.position.set(XS[lane], 0.2, SPAWN_Z);
+    scene.add(mesh);
+    notes.push({ lane, hitTime, gold, mesh });
+  }
+  function removeNote(n) {
+    scene.remove(n.mesh);
+    notes = notes.filter(x => x !== n);
+  }
+
+  // ---------- sound ----------
+  let actx = null;
+  function audio() {
+    if (!actx) { try { actx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {} }
+    if (actx && actx.state === 'suspended') actx.resume();
+    return actx;
+  }
+  function pluckSound(freq, dull) {
+    const a = audio(); if (!a) return;
+    const t = a.currentTime;
+    const o = a.createOscillator(), o2 = a.createOscillator(), g = a.createGain(), f = a.createBiquadFilter();
+    o.type = dull ? 'square' : 'triangle';
+    o2.type = 'sine';
+    o.frequency.value = dull ? 80 : freq;
+    o2.frequency.value = dull ? 82 : freq * 2;
+    f.type = 'lowpass'; f.frequency.setValueAtTime(dull ? 400 : 3200, t);
+    f.frequency.exponentialRampToValueAtTime(dull ? 150 : 600, t + 0.4);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(dull ? 0.12 : 0.28, t + 0.005);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + (dull ? 0.25 : 0.9));
+    o.connect(f); o2.connect(f); f.connect(g); g.connect(a.destination);
+    o.start(t); o2.start(t); o.stop(t + 1); o2.stop(t + 1);
+  }
+
+  // ---------- HUD ----------
+  const $score = document.getElementById('score');
+  const $time = document.getElementById('time');
+  const $overlay = document.getElementById('overlay');
+  const $card = document.getElementById('card');
+  function drawHud() {
+    $score.textContent = score;
+    $time.textContent = Math.max(0, timeLeft).toFixed(1);
+    $time.classList.toggle('low', timeLeft <= 10);
+  }
+
+  const tmp = new THREE.Vector3();
+  function screenPos(x, z) {
+    tmp.set(x, 0.2, z).project(camera);
+    return { x: (tmp.x + 1) / 2 * innerWidth, y: (1 - tmp.y) / 2 * innerHeight };
+  }
+  function popup(lane, text, kind) {
+    const p = screenPos(XS[lane], -1.2);
+    const d = document.createElement('div');
+    d.className = 'pop ' + kind;
+    d.textContent = text;
+    d.style.left = p.x + 'px'; d.style.top = p.y + 'px';
+    document.body.appendChild(d);
+    setTimeout(() => d.remove(), 800);
+  }
+
+  // ---------- game state ----------
+  let state = 'start';     // start | play | over
+  let t = 0, timeLeft = ROUND, score = 0, nextBeat = 0, lastLane = -1;
+  let canRestartAt = 0;
+
+  function startGame() {
+    notes.slice().forEach(removeNote);
+    t = 0; timeLeft = ROUND; score = 0; nextBeat = 2.5; lastLane = -1;
+    state = 'play';
+    $overlay.classList.add('hidden');
+    audio();
+    drawHud();
+  }
+
+  function endGame(reason) {
+    state = 'over';
+    canRestartAt = performance.now() + 700;
+    $card.innerHTML =
+      '<div class="label">' + reason + '</div>' +
+      '<div class="big">' + score + '</div>' +
+      '<div class="go">Play again</div>';
+    $overlay.classList.remove('hidden');
+  }
+
+  function addMistake(lane, text) {
+    score -= 1;
+    popup(lane, text, 'bad');
+    pluckSound(0, true);
+  }
+
+  function pluck(lane) {
+    const s = strings[lane];
+    s.amp = 1; s.flash = 1;
+    if (state !== 'play') return;
+
+    let best = null, bestD = Infinity;
+    for (const n of notes) {
+      if (n.lane !== lane) continue;
+      const d = Math.abs(n.hitTime - t);
+      if (d < bestD) { bestD = d; best = n; }
+    }
+
+    if (best && bestD <= HIT_WIN) {
+      score += 3;
+      popup(lane, '+3', best.gold ? 'bonus' : 'good');
+      pluckSound(PITCH[lane] * (best.gold ? 2 : 1));
+      removeNote(best);
+    } else if (best && best.gold && bestD <= SLIP_WIN) {
+      timeLeft -= 3;
+      removeNote(best);
+      addMistake(lane, '−1  −3s');
+    } else {
+      addMistake(lane, '−1');
+    }
+    drawHud();
+  }
+
+  // ---------- input ----------
+  function startOrRestart() {
+    if (state === 'start') { startGame(); return true; }
+    if (state === 'over') {
+      if (performance.now() >= canRestartAt) startGame();
+      return true;
+    }
+    return false;
+  }
+
+  addEventListener('keydown', e => {
+    if (e.repeat) return;
+    const lane = KEYS.indexOf(e.key.toUpperCase());
+    if (state !== 'play') {
+      if (lane >= 0 || e.key === 'Enter' || e.key === ' ') startOrRestart();
+      return;
+    }
+    if (lane >= 0) { e.preventDefault(); pluck(lane); }
+  });
+
+  addEventListener('pointerdown', e => {
+    if (startOrRestart()) return;
+    // pick the string closest to where you clicked/tapped, measured at the hit line
+    let best = 0, bestD = Infinity;
+    XS.forEach((x, i) => {
+      const d = Math.abs(screenPos(x, 0).x - e.clientX);
+      if (d < bestD) { bestD = d; best = i; }
+    });
+    pluck(best);
+  });
+
+  // ---------- layout ----------
+  function resize() {
+    const w = innerWidth, h = innerHeight, aspect = w / h;
+    renderer.setSize(w, h);
+    camera.aspect = aspect;
+    // widen the view on narrow (phone) screens so all four strings fit
+    camera.fov = aspect < 0.95 ? Math.min(88, 50 * Math.pow(0.95 / aspect, 0.85)) : 50;
+    camera.updateProjectionMatrix();
+  }
+  addEventListener('resize', resize);
+  resize();
+
+  // ---------- start screen ----------
+  $card.innerHTML =
+    '<h1>Pluck</h1>' +
+    '<p class="sub">Pluck each string as its note crosses the gold line.<br>' +
+    'Press <b>D F G H</b>, or click or tap the string.</p>' +
+    '<p class="rules">+3 for every string you hit, −1 for every one you miss. ' +
+    'Gold notes can pass by for free, but pluck one off-beat and you lose 3 seconds. ' +
+    'See how many points you get in a minute.</p>' +
+    '<div class="go">Tap or press a key to start</div>';
+  drawHud();
+
+  // ---------- loop ----------
+  let last = performance.now();
+  function frame(now) {
+    const dt = Math.min(0.05, (now - last) / 1000);
+    last = now;
+
+    if (state === 'play') {
+      t += dt;
+      timeLeft -= dt;
+
+      // schedule notes on the beat
+      while (nextBeat < t + TRAVEL) {
+        if (Math.random() < 0.55) {
+          let lane = Math.floor(Math.random() * 4);
+          if (lane === lastLane && Math.random() < 0.5) lane = (lane + 1 + Math.floor(Math.random() * 3)) % 4;
+          lastLane = lane;
+          makeNote(lane, nextBeat, Math.random() < GOLD_CHANCE);
+        }
+        nextBeat += BEAT;
+      }
+
+      // move notes; plain notes that pass unplucked cost a point, gold ones just go by
+      for (const n of notes.slice()) {
+        n.mesh.position.z = -(n.hitTime - t) * SPEED;
+        if (t - n.hitTime > HIT_WIN) {
+          if (!n.gold) { removeNote(n); if (state === 'play') addMistake(n.lane, '−1'); }
+          else if (n.mesh.position.z > 4) removeNote(n);
+        }
+      }
+
+      if (state === 'play' && timeLeft <= 0) { timeLeft = 0; endGame("Time's up"); }
+      drawHud();
+    }
+
+    // gold notes spin a little so they stand out
+    for (const n of notes) if (n.gold) n.mesh.rotation.y += dt * 3;
+
+    // string vibration + flash
+    strings.forEach((s, i) => {
+      s.mesh.position.x = XS[i] + Math.sin(now * 0.09) * 0.045 * s.amp;
+      s.amp *= Math.pow(0.02, dt);
+      s.flash = Math.max(0, s.flash - dt * 4);
+      s.mesh.material.emissive.setRGB(0.9 * s.flash, 0.6 * s.flash, 0.1 * s.flash);
+    });
+
+    // keep each key letter under its string, just below the gold line
+    keyLabels.forEach((d, i) => {
+      const p = screenPos(XS[i], 1.0);
+      d.style.left = p.x + 'px'; d.style.top = p.y + 'px';
+    });
+
+    renderer.render(scene, camera);
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
